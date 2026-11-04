@@ -2,14 +2,21 @@
 
 #include "config.h"
 
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <libintl.h>
 #include <systemd/sd-varlink.h>
 #include <libeconf.h>
 #include <libeconf_ext.h>
+
+extern char **environ;
 
 #include "basics.h"
 #include "common.h"
@@ -18,6 +25,84 @@
 #ifndef _
 #define _(String) gettext(String)
 #endif
+
+/* Spawns a text-mode polkit authentication agent (pkttyagent) for the
+   duration of a privileged call, so that a polkit rule requiring a
+   password can actually prompt for one on the terminal. Mirrors
+   systemd's own polkit_agent_open() (src/shared/polkit-agent.c).
+
+   pkttyagent is given no --process/--system-bus-name, so it authenticates
+   for its *parent* process, i.e. this very process -- which is exactly
+   the subject rebootmgrd's CheckAuthorization call already builds from
+   the peer's pidfd. Readiness is signalled by pkttyagent closing the
+   notify-fd once it has registered with polkitd; if it exits instead
+   (e.g. because it isn't installed, or registration failed), there is no
+   usable agent.
+
+   Returns the agent's pid on success, or -1 if no agent could be set up
+   (not an error -- the caller just proceeds without interactive auth). */
+static pid_t
+polkit_agent_open(void)
+{
+  if (geteuid() == 0 || !isatty(STDIN_FILENO))
+    return -1;
+
+  int pipe_fd[2];
+  if (pipe(pipe_fd) < 0)
+    return -1;
+
+  char fd_str[16];
+  snprintf(fd_str, sizeof(fd_str), "%d", pipe_fd[1]);
+  char *argv[] = { (char *)"pkttyagent", (char *)"--notify-fd", fd_str, (char *)"--fallback", NULL };
+
+  posix_spawn_file_actions_t file_actions;
+  int r = posix_spawn_file_actions_init(&file_actions);
+  if (r != 0)
+    {
+      close(pipe_fd[0]);
+      close(pipe_fd[1]);
+      return -1;
+    }
+  /* The child has no use for the read end; only the write end (passed via
+     --notify-fd) is inherited. */
+  posix_spawn_file_actions_addclose(&file_actions, pipe_fd[0]);
+
+  pid_t pid;
+  r = posix_spawnp(&pid, "pkttyagent", &file_actions, NULL, argv, environ);
+  posix_spawn_file_actions_destroy(&file_actions);
+  close(pipe_fd[1]);
+
+  if (r != 0)
+    {
+      close(pipe_fd[0]);
+      return -1;
+    }
+
+  struct pollfd pfd = { .fd = pipe_fd[0] };
+  int pr = poll(&pfd, 1, 5000);
+  close(pipe_fd[0]);
+
+  int status;
+  if (pr <= 0 || waitpid(pid, &status, WNOHANG) == pid)
+    {
+      /* timeout, poll error, or the child already exited: no usable agent */
+      kill(pid, SIGTERM);
+      waitpid(pid, NULL, 0);
+      return -1;
+    }
+
+  return pid;
+}
+
+static void
+polkit_agent_closep(pid_t *pid)
+{
+  if (*pid > 0)
+    {
+      kill(*pid, SIGTERM);
+      waitpid(*pid, NULL, 0);
+    }
+}
 
 static int
 connect_to_rebootmgr(sd_varlink **ret)
@@ -61,9 +146,12 @@ trigger_reboot(RM_RebootMethod method, bool forced)
   if (r < 0)
     return r;
 
+  _cleanup_(polkit_agent_closep) pid_t agent_pid = polkit_agent_open();
+
   r = sd_json_buildo(&params,
 		     SD_JSON_BUILD_PAIR("Reboot", SD_JSON_BUILD_INTEGER(method)),
-		     SD_JSON_BUILD_PAIR("Force", SD_JSON_BUILD_BOOLEAN(forced)));
+		     SD_JSON_BUILD_PAIR("Force", SD_JSON_BUILD_BOOLEAN(forced)),
+		     SD_JSON_BUILD_PAIR("allowInteractiveAuthentication", SD_JSON_BUILD_BOOLEAN(agent_pid > 0)));
   if (r < 0)
     {
       fprintf(stderr, "Failed to build JSON data: %s\n", strerror(-r));
@@ -123,6 +211,7 @@ cancel_reboot(void)
       {}
   };
   _cleanup_(sd_varlink_unrefp) sd_varlink *link = NULL;
+  _cleanup_(sd_json_variant_unrefp) sd_json_variant *params = NULL;
   sd_json_variant *result;
   int r;
 
@@ -130,8 +219,18 @@ cancel_reboot(void)
   if (r < 0)
     return r;
 
+  _cleanup_(polkit_agent_closep) pid_t agent_pid = polkit_agent_open();
+
+  r = sd_json_buildo(&params,
+		     SD_JSON_BUILD_PAIR("allowInteractiveAuthentication", SD_JSON_BUILD_BOOLEAN(agent_pid > 0)));
+  if (r < 0)
+    {
+      fprintf(stderr, _("Failed to build JSON data: %s\n"), strerror(-r));
+      return r;
+    }
+
   const char *error_id;
-  r = sd_varlink_call(link, "org.openSUSE.rebootmgr.Cancel", NULL, &result, &error_id);
+  r = sd_varlink_call(link, "org.openSUSE.rebootmgr.Cancel", params, &result, &error_id);
   if (r < 0)
     {
       fprintf(stderr, _("Failed to call cancel method: %s\n"), strerror(-r));
@@ -182,8 +281,11 @@ set_strategy(RM_RebootStrategy strategy)
   if (r < 0)
     return r;
 
+  _cleanup_(polkit_agent_closep) pid_t agent_pid = polkit_agent_open();
+
   r = sd_json_buildo(&params,
-		     SD_JSON_BUILD_PAIR("Strategy", SD_JSON_BUILD_INTEGER(strategy)));
+		     SD_JSON_BUILD_PAIR("Strategy", SD_JSON_BUILD_INTEGER(strategy)),
+		     SD_JSON_BUILD_PAIR("allowInteractiveAuthentication", SD_JSON_BUILD_BOOLEAN(agent_pid > 0)));
   if (r < 0)
     {
       fprintf(stderr, _("Failed to build JSON data: %s\n"), strerror(-r));
@@ -254,9 +356,12 @@ set_window(const char *start, const char *duration)
   if (r < 0)
     return r;
 
+  _cleanup_(polkit_agent_closep) pid_t agent_pid = polkit_agent_open();
+
   r = sd_json_buildo(&params,
 		     SD_JSON_BUILD_PAIR("Start", SD_JSON_BUILD_STRING(start)),
-		     SD_JSON_BUILD_PAIR("Duration", SD_JSON_BUILD_STRING(duration)));
+		     SD_JSON_BUILD_PAIR("Duration", SD_JSON_BUILD_STRING(duration)),
+		     SD_JSON_BUILD_PAIR("allowInteractiveAuthentication", SD_JSON_BUILD_BOOLEAN(agent_pid > 0)));
   if (r < 0)
     {
       fprintf(stderr, "Failed to build JSON data: %s\n", strerror(-r));
